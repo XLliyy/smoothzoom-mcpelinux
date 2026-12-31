@@ -11,4 +11,4 @@ add_library(zoom SHARED src/main.cpp)
 
 target_compile_options(zoom PRIVATE -fno-exceptions -fno-rtti -Os -ffunction-sections -fdata-sections)
 target_link_options(zoom PRIVATE -Wl,--gc-sections -Wl,-s)
-target_link_libraries(zoom PRIVATE dl log GLESv2 EGL)
+target_link_libraries(zoom PRIVATE dl log GLESv2 EGL m)

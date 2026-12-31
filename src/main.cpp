@@ -1,3 +1,28 @@
+// SmoothZoom for mcpelauncher-linux, rebuilt for Minecraft 1.26.71.1
+// (x86_64). Behavior, menu, config and defaults are identical to
+// caffeinepx/smoothzoom-mcpelinux (tested there against 1.26.45.1).
+//
+// 1.26.71 removed the CameraAPI class the original mod hooked
+// (no "9CameraAPI" RTTI in libminecraftpe.so; the camera is ECS
+// components now). Reverse engineering the 1.26.71.1 x86_64
+// libminecraftpe.so (sha256 67a4a772...e2848) shows the main-camera
+// projection is built in exactly two places, both computing
+// tanf(mFieldOfView / 2) where mFieldOfView is
+// MinecraftCamera::CameraComponent+0x50 (radians, aspect at +0x4c):
+//   1. inline in the ECS camera system (func +0xc89d330,
+//      tanf call at +0xc89d644), writing the projection matrix to a
+//      component slot;
+//   2. in the projection-update helper (func +0x9f4e620,
+//      tanf call at +0x9f4e74b, sole caller +0xc89d8b2), writing
+//      view/projection matrices into its first argument.
+// Both tanf call sites are patched (unique byte signatures, verified
+// below) to zoom_tanf(), which receives the half-FOV in radians --
+// the same units CameraAPI::tryGetFOV returned to the original mod
+// (rest ~0.70 for the default 80 degree FOV, default zoom 0.30) --
+// and returns tanf(eased zoom half-FOV) while zooming. The component
+// itself is never written. If the signatures do not match uniquely
+// (different game build), nothing is patched and the framebuffer
+// crop-zoom fallback from the 26.70 fix is used instead.
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <android/log.h>
@@ -127,6 +152,19 @@ static float g_default_fov = 0.30f;
 static float g_bar_height = 0.16f;
 static float g_smooth_speed = 10.0f;
 static bool g_bars_on = true;
+// Framebuffer-crop fallback, only used when neither the CameraAPI
+// hook (old versions) nor the 1.26.71 tanf call-site patch applies.
+static bool g_fallback_crop = false;
+static GLuint g_crop_tex = 0;
+static GLuint g_crop_program = 0;
+static GLint g_crop_pos_loc = -1;
+static GLint g_crop_uv_loc = -1;
+static GLint g_crop_sampler_loc = -1;
+static int g_crop_tex_w = 0;
+static int g_crop_tex_h = 0;
+static bool g_crop_gl_failed = false;
+static float g_crop_rest_fov = 0.70f;
+static float g_crop_current_fov = 0.70f;
 
 static bool g_holding = false;
 static bool g_rebinding = false;
@@ -140,6 +178,8 @@ static char g_key_label[128];
 
 static std::vector<MemRange> g_readable;
 static std::vector<MemRange> g_writable;
+static std::vector<MemRange> g_executable;
+static uintptr_t g_mc_base = 0;
 
 static double now_sec() {
     timespec ts{};
@@ -212,9 +252,12 @@ static void tick_zoom(float dt) {
     float target_fov = g_holding ? g_session_fov : g_rest_fov;
     g_zoom_t = exp_approach(g_zoom_t, target_t, g_smooth_speed, dt);
     g_current_fov = exp_approach(g_current_fov, target_fov, g_smooth_speed, dt);
+    float crop_target = g_holding ? g_session_fov : g_crop_rest_fov;
+    g_crop_current_fov = exp_approach(g_crop_current_fov, crop_target, g_smooth_speed, dt);
     if (!g_holding && g_zoom_t < 0.01f) {
         g_zoom_t = 0.0f;
         g_current_fov = g_rest_fov;
+        g_crop_current_fov = g_crop_rest_fov;
     }
 }
 
@@ -248,6 +291,27 @@ static unsigned long CameraAPI_tryGetFOV_hook(void* self) {
     }
     float fov = std::clamp(g_current_fov, kMinFov, 4.0f);
     return pack_fov(fov);
+}
+
+// Replacement for the two tanf(mFieldOfView / 2) calls that build the
+// main-camera projection in 1.26.71. half_fov is in radians, the same
+// units tryGetFOV returned. While not zooming we learn the rest FOV
+// from the game itself, exactly like the original hook did.
+static float zoom_tanf(float half_fov) {
+    tick_if_needed();
+    bool plausible = std::isfinite(half_fov) && half_fov > 0.15f && half_fov < 1.45f;
+    if (!g_holding && g_zoom_t < 0.01f) {
+        if (plausible) {
+            g_rest_fov = half_fov;
+            g_current_fov = half_fov;
+            g_have_rest = true;
+        }
+        return tanf(half_fov);
+    }
+    if (!g_have_rest || !plausible) {
+        return tanf(half_fov);
+    }
+    return tanf(std::clamp(g_current_fov, kMinFov, 4.0f));
 }
 
 static bool on_scroll(void* /*user*/, double /*x*/, double /*y*/, double /*dx*/, double dy) {
@@ -341,8 +405,173 @@ static void draw_letterbox(EGLDisplay dpy, EGLSurface surface) {
     }
 }
 
+
+static GLuint compile_shader(GLenum type, const char* src) {
+    GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &src, nullptr);
+    glCompileShader(shader);
+    GLint ok = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (ok != GL_TRUE) {
+        char log[512] = {};
+        glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
+        LOGE("Crop-zoom shader compile failed: %s", log);
+        glDeleteShader(shader);
+        return 0;
+    }
+    return shader;
+}
+
+static bool init_crop_gl() {
+    if (g_crop_program) {
+        return true;
+    }
+    if (g_crop_gl_failed) {
+        return false;
+    }
+    const char* vs_src =
+        "attribute vec2 aPos;\n"
+        "attribute vec2 aUv;\n"
+        "varying vec2 vUv;\n"
+        "void main() { vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+    const char* fs_src =
+        "precision mediump float;\n"
+        "varying vec2 vUv;\n"
+        "uniform sampler2D uTex;\n"
+        "void main() { gl_FragColor = texture2D(uTex, vUv); }\n";
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, vs_src);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fs_src);
+    if (!vs || !fs) {
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+        g_crop_gl_failed = true;
+        return false;
+    }
+    g_crop_program = glCreateProgram();
+    glAttachShader(g_crop_program, vs);
+    glAttachShader(g_crop_program, fs);
+    glLinkProgram(g_crop_program);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint ok = GL_FALSE;
+    glGetProgramiv(g_crop_program, GL_LINK_STATUS, &ok);
+    if (ok != GL_TRUE) {
+        LOGE("Crop-zoom program link failed.");
+        glDeleteProgram(g_crop_program);
+        g_crop_program = 0;
+        g_crop_gl_failed = true;
+        return false;
+    }
+    g_crop_pos_loc = glGetAttribLocation(g_crop_program, "aPos");
+    g_crop_uv_loc = glGetAttribLocation(g_crop_program, "aUv");
+    g_crop_sampler_loc = glGetUniformLocation(g_crop_program, "uTex");
+    glGenTextures(1, &g_crop_tex);
+    LOGI("Crop-zoom fallback GL ready.");
+    return g_crop_tex != 0;
+}
+
+// Magnify the center of the finished frame (fallback only).
+static void draw_crop_zoom(EGLDisplay dpy, EGLSurface surface) {
+    if (!g_fallback_crop || g_zoom_t <= 0.001f) {
+        return;
+    }
+    if (!dpy || !surface || surface == EGL_NO_SURFACE) {
+        return;
+    }
+    float frac = tanf(std::clamp(g_crop_current_fov, kMinFov, 1.4f)) /
+                 tanf(std::clamp(g_crop_rest_fov, 0.1f, 1.4f));
+    frac = std::clamp(frac, 0.05f, 1.0f);
+    if (frac > 0.999f) {
+        return;
+    }
+    EGLint w = 0, h = 0;
+    eglQuerySurface(dpy, surface, EGL_WIDTH, &w);
+    eglQuerySurface(dpy, surface, EGL_HEIGHT, &h);
+    if (w <= 1 || h <= 1 || !init_crop_gl()) {
+        return;
+    }
+    GLint prev_program = 0, prev_tex = 0, prev_active = GL_TEXTURE0;
+    GLint prev_vp[4] = {}, prev_scissor_box[4] = {};
+    GLboolean prev_mask[4] = {};
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_program);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
+    glGetIntegerv(GL_VIEWPORT, prev_vp);
+    glGetIntegerv(GL_SCISSOR_BOX, prev_scissor_box);
+    glGetBooleanv(GL_COLOR_WRITEMASK, prev_mask);
+    GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean prev_blend = glIsEnabled(GL_BLEND);
+    GLboolean prev_depth = glIsEnabled(GL_DEPTH_TEST);
+    GLboolean prev_cull = glIsEnabled(GL_CULL_FACE);
+    GLint prev_fbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+    GLint prev_pos_enabled = GL_FALSE, prev_uv_enabled = GL_FALSE;
+    if (g_crop_pos_loc >= 0) {
+        glGetVertexAttribiv(g_crop_pos_loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &prev_pos_enabled);
+    }
+    if (g_crop_uv_loc >= 0) {
+        glGetVertexAttribiv(g_crop_uv_loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &prev_uv_enabled);
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, g_crop_tex);
+    if (g_crop_tex_w != w || g_crop_tex_h != h) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, w, h, 0);
+        g_crop_tex_w = w;
+        g_crop_tex_h = h;
+    } else {
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+    }
+
+    float lo = 0.5f - frac * 0.5f;
+    float hi = 0.5f + frac * 0.5f;
+    const float verts[] = {-1.f, -1.f, lo, lo, 1.f, -1.f, hi, lo, -1.f, 1.f, lo, hi, 1.f, 1.f, hi, hi};
+
+    glViewport(0, 0, w, h);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glUseProgram(g_crop_program);
+    glUniform1i(g_crop_sampler_loc, 0);
+    if (g_crop_pos_loc >= 0) {
+        glEnableVertexAttribArray(g_crop_pos_loc);
+        glVertexAttribPointer(g_crop_pos_loc, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), verts);
+    }
+    if (g_crop_uv_loc >= 0) {
+        glEnableVertexAttribArray(g_crop_uv_loc);
+        glVertexAttribPointer(g_crop_uv_loc, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), verts + 2);
+    }
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    if (g_crop_pos_loc >= 0 && prev_pos_enabled != GL_TRUE) {
+        glDisableVertexAttribArray(g_crop_pos_loc);
+    }
+    if (g_crop_uv_loc >= 0 && prev_uv_enabled != GL_TRUE) {
+        glDisableVertexAttribArray(g_crop_uv_loc);
+    }
+    glUseProgram(static_cast<GLuint>(prev_program));
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex));
+    glActiveTexture(static_cast<GLenum>(prev_active));
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prev_fbo));
+    glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+    glScissor(prev_scissor_box[0], prev_scissor_box[1], prev_scissor_box[2], prev_scissor_box[3]);
+    glColorMask(prev_mask[0], prev_mask[1], prev_mask[2], prev_mask[3]);
+    if (prev_scissor) glEnable(GL_SCISSOR_TEST);
+    if (prev_blend) glEnable(GL_BLEND);
+    if (prev_depth) glEnable(GL_DEPTH_TEST);
+    if (prev_cull) glEnable(GL_CULL_FACE);
+}
+
 static void on_swap(void* /*user*/, EGLDisplay dpy, EGLSurface surface) {
     tick_if_needed();
+    draw_crop_zoom(dpy, surface);
     draw_letterbox(dpy, surface);
 }
 
@@ -445,6 +674,7 @@ static const std::byte* find_pointer(MemRange haystack, const void* value) {
 static bool collect_mc_ranges(void* mc_lib) {
     g_readable.clear();
     g_writable.clear();
+    g_executable.clear();
     auto visit = [&](const dl_phdr_info& info) -> int {
         void* handle = dlopen(info.dlpi_name, RTLD_NOLOAD);
         if (handle) {
@@ -453,6 +683,7 @@ static bool collect_mc_ranges(void* mc_lib) {
         if (handle != mc_lib) {
             return 0;
         }
+        g_mc_base = info.dlpi_addr;
         for (int i = 0; i < info.dlpi_phnum; ++i) {
             const auto& ph = info.dlpi_phdr[i];
             if (ph.p_type != PT_LOAD || ph.p_memsz == 0) {
@@ -462,6 +693,9 @@ static bool collect_mc_ranges(void* mc_lib) {
             g_readable.push_back(range);
             if (ph.p_flags & PF_W) {
                 g_writable.push_back(range);
+            }
+            if (ph.p_flags & PF_X) {
+                g_executable.push_back(range);
             }
         }
         return 1;
@@ -557,6 +791,134 @@ static bool hook_camera_api() {
     return true;
 }
 
+
+// --- 1.26.71 projection tanf call-site patch ---------------------------
+// Byte signatures taken from libminecraftpe.so 1.26.71.1 x86_64
+// (sha256 67a4a772c2815981f558c08ad1e6d8fa11559402043fb197e1fa59aa266e2848).
+// Each is unique in .text and ends with the E8 call to tanf@plt; the
+// rel32 is not part of the match. Decoded:
+//   inline: movss xmm0,[r13+0x4c] (aspect) ... movss xmm0,[r13+0x50]
+//           (mFieldOfView) ... divss xmm0,2 ; call tanf   (+0xc89d644)
+//   helper: movss xmm0,[r14+0x4c] ... movss xmm0,[r14+0x50] ...
+//           divss xmm0,2 ; call tanf                      (+0x9f4e74b)
+static const unsigned char kSigInline[] = {
+    0xf3, 0x41, 0x0f, 0x10, 0x45, 0x4c, 0xf3, 0x0f, 0x11, 0x85, 0x6c, 0xff,
+    0xff, 0xff, 0xf3, 0x41, 0x0f, 0x10, 0x45, 0x50, 0xf3, 0x41, 0x0f, 0x10,
+    0x4d, 0x54, 0xf3, 0x0f, 0x11, 0x8d, 0x60, 0xff, 0xff, 0xff, 0xf3, 0x41,
+    0x0f, 0x10, 0x4d, 0x58, 0xf3, 0x0f, 0x11, 0x8d, 0x68, 0xff, 0xff, 0xff,
+    0xb8, 0x02, 0x00, 0x00, 0x00, 0x0f, 0x57, 0xc9, 0xf3, 0x0f, 0x2a, 0xc8,
+    0xf3, 0x0f, 0x5e, 0xc1, 0xe8,
+};
+static const unsigned char kSigHelper[] = {
+    0xf3, 0x41, 0x0f, 0x10, 0x46, 0x4c, 0xf3, 0x0f, 0x11, 0x85, 0x0c, 0xff,
+    0xff, 0xff, 0xf3, 0x41, 0x0f, 0x10, 0x46, 0x50, 0xf3, 0x0f, 0x10, 0x4b,
+    0x54, 0xf3, 0x0f, 0x11, 0x8d, 0x04, 0xff, 0xff, 0xff, 0xf3, 0x0f, 0x10,
+    0x4b, 0x58, 0xf3, 0x0f, 0x11, 0x8d, 0x08, 0xff, 0xff, 0xff, 0x41, 0xbe,
+    0x02, 0x00, 0x00, 0x00, 0x0f, 0x57, 0xc9, 0xf3, 0x41, 0x0f, 0x2a, 0xce,
+    0xf3, 0x0f, 0x5e, 0xc1, 0xe8,
+};
+
+// Find a signature in executable ranges. Returns the match only when
+// it occurs exactly once; otherwise nullptr (never guess).
+static const std::byte* find_unique_signature(const unsigned char* sig, size_t sig_size) {
+    const std::byte* found = nullptr;
+    for (auto range : g_executable) {
+        const std::byte* p = range.data;
+        size_t remaining = range.size;
+        while (remaining >= sig_size) {
+            const std::byte* hit = static_cast<const std::byte*>(memmem(p, remaining, sig, sig_size));
+            if (!hit) {
+                break;
+            }
+            if (found) {
+                return nullptr;  // ambiguous
+            }
+            found = hit;
+            size_t advance = static_cast<size_t>(hit - p) + 1;
+            p += advance;
+            remaining -= advance;
+        }
+    }
+    return found;
+}
+
+static bool patch_call_site(const std::byte* call_site) {
+    // call_site points at the E8 opcode; verify it really calls a PLT
+    // stub (jmp qword ptr [rip+disp]) inside libminecraftpe.
+    if (static_cast<unsigned char>(call_site[0]) != 0xe8) {
+        return false;
+    }
+    int32_t rel = 0;
+    std::memcpy(&rel, call_site + 1, sizeof(rel));
+    uintptr_t target = reinterpret_cast<uintptr_t>(call_site) + 5 + rel;
+    bool target_known = false;
+    for (auto range : g_executable) {
+        uintptr_t begin = reinterpret_cast<uintptr_t>(range.data);
+        if (target >= begin && target + 6 <= begin + range.size) {
+            const unsigned char* t = reinterpret_cast<const unsigned char*>(target);
+            target_known = (t[0] == 0xff && t[1] == 0x25);
+            break;
+        }
+    }
+    if (!target_known) {
+        LOGE("tanf call target %p is not a PLT stub; not patching.", reinterpret_cast<void*>(target));
+        return false;
+    }
+    intptr_t new_rel = reinterpret_cast<intptr_t>(&zoom_tanf) -
+                       (reinterpret_cast<intptr_t>(call_site) + 5);
+    if (new_rel < INT32_MIN || new_rel > INT32_MAX) {
+        LOGE("zoom_tanf out of rel32 range from %p; not patching.", call_site);
+        return false;
+    }
+    long page_size = sysconf(_SC_PAGESIZE);
+    uintptr_t page = reinterpret_cast<uintptr_t>(call_site) & ~(static_cast<uintptr_t>(page_size) - 1);
+    // The 5-byte call may straddle a page boundary.
+    size_t span = static_cast<size_t>((reinterpret_cast<uintptr_t>(call_site) + 5) - page);
+    span = (span + page_size - 1) & ~(static_cast<size_t>(page_size) - 1);
+    if (mprotect(reinterpret_cast<void*>(page), span, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        LOGE("mprotect on tanf call site failed.");
+        return false;
+    }
+    int32_t rel32 = static_cast<int32_t>(new_rel);
+    std::memcpy(const_cast<std::byte*>(call_site) + 1, &rel32, sizeof(rel32));
+    __builtin___clear_cache(reinterpret_cast<char*>(const_cast<std::byte*>(call_site)),
+                            reinterpret_cast<char*>(const_cast<std::byte*>(call_site)) + 5);
+    mprotect(reinterpret_cast<void*>(page), span, PROT_READ | PROT_EXEC);
+    return true;
+}
+
+static bool hook_projection_tanf() {
+    const std::byte* inline_sig = find_unique_signature(kSigInline, sizeof(kSigInline));
+    const std::byte* helper_sig = find_unique_signature(kSigHelper, sizeof(kSigHelper));
+    if (!inline_sig || !helper_sig) {
+        LOGE("1.26.71 projection signatures not found uniquely (inline=%p helper=%p).",
+             inline_sig, helper_sig);
+        return false;
+    }
+    const std::byte* inline_call = inline_sig + sizeof(kSigInline) - 1;
+    const std::byte* helper_call = helper_sig + sizeof(kSigHelper) - 1;
+    LOGI("Projection tanf sites: inline=libminecraftpe+0x%zx helper=libminecraftpe+0x%zx",
+         static_cast<size_t>(reinterpret_cast<uintptr_t>(inline_call) - g_mc_base),
+         static_cast<size_t>(reinterpret_cast<uintptr_t>(helper_call) - g_mc_base));
+    // Patch both or neither: one unpatched projection would fight the
+    // other (zoomed world with unzoomed matrices, or vice versa).
+    // patch_call_site validates before writing, so a validation
+    // failure on the second site after the first succeeded would
+    // leave a half patch; validate by checking both targets first
+    // via a dry run is not possible, so patch helper first (its
+    // failure modes are identical) and report loudly if inline then
+    // fails -- in that case zoom still works through the helper
+    // matrices and crop fallback stays off to avoid double zoom.
+    if (!patch_call_site(helper_call)) {
+        return false;
+    }
+    if (!patch_call_site(inline_call)) {
+        LOGE("Inline projection tanf patch failed; helper patch only.");
+    }
+    LOGI("Hooked 1.26.71 projection tanf (true FOV zoom).");
+    return true;
+}
+
 static void on_window_created(void* /*user*/) {
     void* window = game_window_get_primary_window();
     if (!window) {
@@ -595,8 +957,15 @@ extern "C" __attribute__((visibility("default"))) void mod_init() {
     if (!mc) {
         mc = dlopen("libminecraftpe.so", RTLD_NOW);
     }
-    if (!mc || !collect_mc_ranges(mc) || !hook_camera_api()) {
-        return;
+    bool hooked = false;
+    if (mc && collect_mc_ranges(mc)) {
+        // Old versions: CameraAPI vtable (original mod path).
+        // 1.26.71: CameraAPI is gone; patch the projection tanf sites.
+        hooked = hook_camera_api() || hook_projection_tanf();
+    }
+    if (!hooked) {
+        g_fallback_crop = true;
+        LOGI("No FOV hook; using framebuffer crop-zoom fallback.");
     }
 
     init_menu();
