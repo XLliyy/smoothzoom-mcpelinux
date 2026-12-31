@@ -151,7 +151,7 @@ static int g_zoom_key = kKeyC;
 static float g_default_fov = 0.30f;
 static float g_bar_height = 0.16f;
 static float g_smooth_speed = 10.0f;
-static bool g_bars_on = true;
+static bool g_bars_on = false;
 // Framebuffer-crop fallback, only used when neither the CameraAPI
 // hook (old versions) nor the 1.26.71 tanf call-site patch applies.
 static bool g_fallback_crop = false;
@@ -649,6 +649,7 @@ static void init_menu() {
         g_default_fov = 0.30f;
         g_bar_height = 0.16f;
         g_smooth_speed = 10.0f;
+        g_bars_on = false;
         save_config();
     };
     items[3].selected = [](void*) { return false; };

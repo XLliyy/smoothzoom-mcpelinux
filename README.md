@@ -8,6 +8,15 @@ release to ease back. Each hold starts from the default zoom.
 Launcher overlay **Mods → Zoom** rebinds the key and changes default
 zoom / bar height / ease speed / black bars.
 
+Default `zoom.conf`:
+
+```ini
+zoomFov=0.3000
+barHeight=0.1600
+smoothSpeed=10.0000
+bars=0
+```
+
 ## Install (Trinity Launcher Flatpak)
 
 ```bash
